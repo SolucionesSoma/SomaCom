@@ -59,19 +59,22 @@ class Command(BaseCommand):
                     except Exception as exc:
                         item.status = "failed"
                         item.error = str(exc)
+                        self.stderr.write(
+                            f"[scheduler] send failed dispatch={item.id} campaign={item.campaign_id} device={self._resolve_device_id(item)} error={exc}"
+                        )
                         self.stderr.write(f"[dispatch:{item.id}] FAILED: {item.error}")
                     item.save(update_fields=["status", "sent_at", "gowa_message_id", "error", "updated_at"])
                     mark_campaign_if_finished(item.campaign)
 
     @staticmethod
     def _resolve_device_id(dispatch: CampaignDispatch) -> str:
-        campaign_device = (dispatch.campaign.gowa_device_id or "").strip()
-        if campaign_device:
-            return campaign_device
         profile, _ = SubscriptionProfile.objects.get_or_create(
             user=dispatch.campaign.owner, defaults={"tier": "free"}
         )
         profile_device = (profile.gowa_device_id or "").strip()
         if profile_device:
             return profile_device
+        campaign_device = (dispatch.campaign.gowa_device_id or "").strip()
+        if campaign_device:
+            return campaign_device
         return settings.GOWA_DEVICE_ID

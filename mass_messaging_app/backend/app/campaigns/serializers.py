@@ -162,6 +162,14 @@ class CampaignSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         request = self.context["request"]
         header_device_id = (request.headers.get("X-Device-Id") or "").strip()
+        profile, _ = SubscriptionProfile.objects.get_or_create(
+            user=instance.owner, defaults={"tier": "free"}
+        )
+        if header_device_id and profile.gowa_device_id != header_device_id:
+            profile.gowa_device_id = header_device_id
+            profile.save(update_fields=["gowa_device_id"])
+
+        effective_device_id = header_device_id or profile.gowa_device_id or settings.GOWA_DEVICE_ID
         old_image = instance.image
         incoming_image = validated_data.get("image", None)
         contact_ids = validated_data.pop("contact_ids", None)
@@ -175,8 +183,8 @@ class CampaignSerializer(serializers.ModelSerializer):
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
-        if header_device_id:
-            instance.gowa_device_id = header_device_id
+        if effective_device_id:
+            instance.gowa_device_id = effective_device_id
         instance.save()
         if incoming_image and old_image and old_image.name != instance.image.name:
             old_image.delete(save=False)

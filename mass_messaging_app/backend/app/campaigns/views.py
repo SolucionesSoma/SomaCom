@@ -453,13 +453,13 @@ def _send_dispatch(dispatch: CampaignDispatch, client: GowaClient):
 
 
 def _resolve_dispatch_device_id(dispatch: CampaignDispatch) -> str:
-    campaign_device = (dispatch.campaign.gowa_device_id or "").strip()
-    if campaign_device:
-        return campaign_device
     profile, _ = SubscriptionProfile.objects.get_or_create(
         user=dispatch.campaign.owner, defaults={"tier": "free"}
     )
     profile_device = (profile.gowa_device_id or "").strip()
     if profile_device:
         return profile_device
+    campaign_device = (dispatch.campaign.gowa_device_id or "").strip()
+    if campaign_device:
+        return campaign_device
     return settings.GOWA_DEVICE_ID

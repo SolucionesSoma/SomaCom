@@ -1,0 +1,88 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mass_messaging}
+      POSTGRES_USER: ${POSTGRES_USER:-mass_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mass_pass}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mass_user} -d ${POSTGRES_DB:-mass_messaging}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  whatsapp_go:
+    build:
+      context: ../go-whatsapp-web-multidevice
+      dockerfile: ./docker/golang.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      APP_PORT: "3000"
+      APP_HOST: "0.0.0.0"
+      APP_DEBUG: "true"
+      APP_OS: "Chrome"
+      APP_BASIC_AUTH: ${GOWA_BASIC_AUTH:-admin:admin}
+      WHATSAPP_ACCOUNT_VALIDATION: "false"
+    volumes:
+      - gowa_data:/app/storages
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: python manage.py runserver 0.0.0.0:8000
+    volumes:
+      - ./backend/app:/app
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./.env
+    depends_on:
+      db:
+        condition: service_healthy
+      whatsapp_go:
+        condition: service_started
+
+  scheduler:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: python manage.py run_scheduler
+    volumes:
+      - ./backend/app:/app
+    env_file:
+      - ./.env
+    environment:
+      RUN_MIGRATIONS: "false"
+      RUN_CREATE_SUPERUSER: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+      whatsapp_go:
+        condition: service_started
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api}
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
+  gowa_data:

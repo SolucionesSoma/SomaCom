@@ -9,6 +9,7 @@ class SubscriptionProfile(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="subscription")
     tier = models.CharField(max_length=16, choices=TIER_CHOICES, default="free")
     gowa_device_id = models.CharField(max_length=128, blank=True, default="")
+    whatsapp_phone = models.CharField(max_length=32, blank=True, default="")
     monthly_price = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -100,6 +101,21 @@ class WebhookEventLog(models.Model):
 
     def __str__(self):
         return f"{self.event or 'unknown'} [{self.created_at}]"
+
+
+class PasswordResetToken(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="password_reset_tokens")
+    code_hash = models.CharField(max_length=128)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(blank=True, null=True)
+    attempts = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"reset-token:{self.user_id}:{self.created_at}"
 
 
 def is_service_mode():

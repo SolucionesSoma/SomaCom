@@ -208,6 +208,7 @@ class CampaignSerializer(serializers.ModelSerializer):
 
 class PasswordResetRequestSerializer(serializers.Serializer):
     email_or_username = serializers.CharField(max_length=150)
+    whatsapp_phone = serializers.CharField(max_length=32)
 
     def validate_email_or_username(self, value):
         cleaned = sanitize_text(value, 150, "Usuario/Email")
@@ -215,11 +216,24 @@ class PasswordResetRequestSerializer(serializers.Serializer):
             validate_email(cleaned)
         return cleaned
 
+    def validate_whatsapp_phone(self, value):
+        return normalize_phone(value)
+
 
 class PasswordResetConfirmSerializer(serializers.Serializer):
-    uid = serializers.CharField()
-    token = serializers.CharField()
+    email_or_username = serializers.CharField(max_length=150)
+    whatsapp_phone = serializers.CharField(max_length=32)
+    token = serializers.CharField(max_length=16)
     new_password = serializers.CharField(min_length=8, max_length=128)
+
+    def validate_email_or_username(self, value):
+        cleaned = sanitize_text(value, 150, "Usuario/Email")
+        if "@" in cleaned:
+            validate_email(cleaned)
+        return cleaned
+
+    def validate_whatsapp_phone(self, value):
+        return normalize_phone(value)
 
     def validate_new_password(self, value):
         return sanitize_text(value, 128, "Nueva contraseña")

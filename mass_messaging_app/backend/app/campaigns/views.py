@@ -1,16 +1,15 @@
-﻿import hashlib
+import hashlib
 import hmac
 import json
 import logging
+import re
+import secrets
 
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.contrib.auth.tokens import default_token_generator
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
-from django.utils.encoding import force_bytes, force_str
-from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from requests import RequestException
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -19,7 +18,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from .models import Campaign, CampaignDispatch, Contact, SubscriptionProfile, WebhookEventLog
+from .models import Campaign, CampaignDispatch, Contact, PasswordResetToken, SubscriptionProfile
 from .serializers import (
     CampaignSerializer,
     ContactSerializer,
@@ -42,29 +41,57 @@ class PasswordResetRequestView(APIView):
         serializer = PasswordResetRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         value = serializer.validated_data["email_or_username"]
+        whatsapp_phone = serializer.validated_data["whatsapp_phone"]
 
-        user = None
-        if "@" in value:
-            user = User.objects.filter(email__iexact=value).first()
-        else:
-            user = User.objects.filter(username__iexact=value).first()
+        user = User.objects.filter(email__iexact=value).first() if "@" in value else User.objects.filter(username__iexact=value).first()
+        if not user:
+            return Response({"detail": "No se encontró una cuenta con esos datos."}, status=404)
 
-        debug_payload = {}
-        if user:
-            uid = urlsafe_base64_encode(force_bytes(user.pk))
-            token = default_token_generator.make_token(user)
-            frontend_url = getattr(settings, "FRONTEND_RESET_PASSWORD_URL", "http://localhost:5173/reset-password")
-            reset_url = f"{frontend_url}?uid={uid}&token={token}"
-            logger.warning("Password reset link for %s: %s", user.username, reset_url)
-            if settings.DEBUG:
-                debug_payload = {"uid": uid, "token": token, "reset_url": reset_url}
+        profile, _ = SubscriptionProfile.objects.get_or_create(user=user, defaults={"tier": "free"})
+        device_id = _resolve_profile_device_id(profile)
+        if not device_id:
+            return Response({"detail": "La cuenta no tiene un dispositivo gowa asociado."}, status=400)
 
-        return Response(
-            {
-                "detail": "Si la cuenta existe, recibirás instrucciones para restablecer la contraseña.",
-                **debug_payload,
-            }
+        client = GowaClient()
+        try:
+            status_data = client.device_status(device_id=device_id)
+        except Exception as exc:
+            return Response({"detail": f"No se pudo validar el dispositivo en gowa: {exc}"}, status=502)
+
+        active_phone = _extract_phone_from_device_status(status_data)
+        if not active_phone:
+            return Response(
+                {"detail": "No se pudo obtener el número activo del dispositivo en gowa."},
+                status=400,
+            )
+        if active_phone != whatsapp_phone:
+            return Response(
+                {"detail": "El número ingresado no coincide con el WhatsApp activo del usuario."},
+                status=400,
+            )
+
+        code = "".join(secrets.choice("0123456789") for _ in range(6))
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        PasswordResetToken.objects.filter(user=user, used_at__isnull=True).update(used_at=timezone.now())
+        token_row = PasswordResetToken.objects.create(
+            user=user,
+            code_hash=code_hash,
+            expires_at=timezone.now() + timezone.timedelta(minutes=10),
+            attempts=0,
         )
+
+        message = (
+            f"Tu código de recuperación es: {code}. "
+            "Vence en 10 minutos. Si no solicitaste este código, ignora este mensaje."
+        )
+        try:
+            client.send_text_message(phone=whatsapp_phone, message=message, device_id=device_id)
+        except Exception as exc:
+            token_row.used_at = timezone.now()
+            token_row.save(update_fields=["used_at"])
+            return Response({"detail": f"No se pudo enviar el token por WhatsApp: {exc}"}, status=502)
+
+        return Response({"detail": "Token enviado por WhatsApp. Ingresa el código para continuar."})
 
 
 class PasswordResetConfirmView(APIView):
@@ -77,21 +104,60 @@ class PasswordResetConfirmView(APIView):
         serializer = PasswordResetConfirmSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        uid = serializer.validated_data["uid"]
+        value = serializer.validated_data["email_or_username"]
+        whatsapp_phone = serializer.validated_data["whatsapp_phone"]
         token = serializer.validated_data["token"]
         password = serializer.validated_data["new_password"]
 
-        try:
-            user_id = force_str(urlsafe_base64_decode(uid))
-            user = User.objects.get(pk=user_id)
-        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
-            return Response({"detail": "Token inválido."}, status=400)
+        user = User.objects.filter(email__iexact=value).first() if "@" in value else User.objects.filter(username__iexact=value).first()
+        if not user:
+            return Response({"detail": "Cuenta no encontrada."}, status=404)
 
-        if not default_token_generator.check_token(user, token):
-            return Response({"detail": "Token inválido o expirado."}, status=400)
+        profile, _ = SubscriptionProfile.objects.get_or_create(user=user, defaults={"tier": "free"})
+        device_id = _resolve_profile_device_id(profile)
+        if not device_id:
+            return Response({"detail": "La cuenta no tiene un dispositivo gowa asociado."}, status=400)
+
+        client = GowaClient()
+        try:
+            status_data = client.device_status(device_id=device_id)
+        except Exception as exc:
+            return Response({"detail": f"No se pudo validar el dispositivo en gowa: {exc}"}, status=502)
+
+        active_phone = _extract_phone_from_device_status(status_data)
+        if not active_phone:
+            return Response(
+                {"detail": "No se pudo obtener el número activo del dispositivo en gowa."},
+                status=400,
+            )
+        if active_phone != whatsapp_phone:
+            return Response(
+                {"detail": "El número ingresado no coincide con el WhatsApp activo del usuario."},
+                status=400,
+            )
+
+        token_row = PasswordResetToken.objects.filter(
+            user=user,
+            used_at__isnull=True,
+            expires_at__gt=timezone.now(),
+        ).first()
+        if not token_row:
+            return Response({"detail": "No hay token activo o ya expiró."}, status=400)
+        if token_row.attempts >= 5:
+            token_row.used_at = timezone.now()
+            token_row.save(update_fields=["used_at"])
+            return Response({"detail": "Token bloqueado por intentos excedidos."}, status=400)
+
+        incoming_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if incoming_hash != token_row.code_hash:
+            token_row.attempts = token_row.attempts + 1
+            token_row.save(update_fields=["attempts"])
+            return Response({"detail": "Token inválido."}, status=400)
 
         user.set_password(password)
         user.save(update_fields=["password"])
+        token_row.used_at = timezone.now()
+        token_row.save(update_fields=["used_at"])
         return Response({"detail": "Contraseña actualizada correctamente."})
 
 
@@ -208,45 +274,18 @@ class GowaWebhookView(APIView):
                 expected,
             )
 
-        headers_snapshot = {
-            "x_hub_signature_256": signature,
-            "content_type": request.headers.get("Content-Type", ""),
-            "user_agent": request.headers.get("User-Agent", ""),
-        }
-
-        WebhookEventLog.objects.create(
-            event=str(payload.get("event", "")),
-            device_id=str(payload.get("device_id", "")),
-            signature=signature,
-            signature_valid=signature_valid,
-            headers=headers_snapshot,
-            payload=payload if isinstance(payload, dict) else {},
-            raw_body=body.decode("utf-8", errors="replace"),
-        )
-
         return Response({"ok": True, "signature_valid": signature_valid}, status=200)
 
 
 class GowaWebhookLogListView(APIView):
     def get(self, request):
-        try:
-            requested_limit = int(request.query_params.get("limit", "50"))
-        except (TypeError, ValueError):
-            requested_limit = 50
-        limit = min(max(requested_limit, 1), 200)
-        rows = (
-            WebhookEventLog.objects.values(
-                "id",
-                "event",
-                "device_id",
-                "signature_valid",
-                "headers",
-                "payload",
-                "created_at",
-            )
-            .order_by("-created_at")[:limit]
+        return Response(
+            {
+                "count": 0,
+                "results": [],
+                "detail": "Webhook logs deshabilitados para evitar crecimiento de base de datos.",
+            }
         )
-        return Response({"count": len(rows), "results": list(rows)})
 
 
 class ContactViewSet(viewsets.ModelViewSet):
@@ -463,3 +502,38 @@ def _resolve_dispatch_device_id(dispatch: CampaignDispatch) -> str:
     if campaign_device:
         return campaign_device
     return settings.GOWA_DEVICE_ID
+
+
+def _resolve_profile_device_id(profile: SubscriptionProfile) -> str:
+    profile_device = (profile.gowa_device_id or "").strip()
+    if profile_device:
+        return profile_device
+    return (settings.GOWA_DEVICE_ID or "").strip()
+
+
+def _extract_phone_from_device_status(payload: dict) -> str:
+    def _digits(value):
+        return re.sub(r"\D+", "", str(value or ""))
+
+    candidates = []
+    direct_keys = ("wid", "jid", "phone", "number", "user")
+    for key in direct_keys:
+        if key in payload:
+            candidates.append(payload.get(key))
+
+    results = payload.get("results")
+    if isinstance(results, dict):
+        for key in ("wid", "jid", "phone", "number", "user"):
+            if key in results:
+                candidates.append(results.get(key))
+        for nested in ("me", "account", "profile"):
+            value = results.get(nested)
+            if isinstance(value, dict):
+                for key in ("wid", "jid", "phone", "number", "user"):
+                    candidates.append(value.get(key))
+
+    for raw in candidates:
+        digits = _digits(raw)
+        if len(digits) >= 8:
+            return digits
+    return ""

@@ -184,7 +184,12 @@ class GowaClient:
             raise ValueError("Teléfono vacío o inválido.")
 
         if settings.GOWA_VALIDATE_PHONE_BEFORE_SEND:
-            check = self.request_json("get", "/user/check", params={"phone": re.sub(r"\D+", "", phone)})
+            check = self.request_json(
+                "get",
+                "/user/check",
+                device_id=device_id,
+                params={"phone": re.sub(r"\D+", "", phone)},
+            )
             is_on_whatsapp = bool((check.get("results") or {}).get("is_on_whatsapp"))
             if not is_on_whatsapp:
                 raise ValueError(f"El número {phone} no está registrado en WhatsApp.")
@@ -250,6 +255,24 @@ class GowaClient:
         if text and link:
             return f"{text}\n{link}"
         return text or link or ""
+
+    def send_text_message(self, phone: str, message: str, device_id: str = ""):
+        phone_jid = to_whatsapp_jid(phone)
+        if not phone_jid:
+            raise ValueError("Teléfono vacío o inválido.")
+        response = requests.post(
+            self._build_url("/send/message"),
+            json={"phone": phone_jid, "message": message},
+            headers=self._build_headers(device_id=device_id),
+            auth=self.auth,
+            timeout=30,
+        )
+        if response.status_code >= 400:
+            raise requests.HTTPError(
+                f"{response.status_code} Client Error: {response.text}",
+                response=response,
+            )
+        return response.json()
 
 
 def mark_campaign_if_finished(campaign):
